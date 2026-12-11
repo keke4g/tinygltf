@@ -1,0 +1,4 @@
+{"asset":{"version":"2.0"},
+ "buffers":[{"byteLength":1048576,"uri":"data:application/octet-stream;base64,A"}],
+ "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":1048576}],
+ "accessors":[{"bufferView":0,"componentType":5126,"count":87381,"type":"VEC3"}]}

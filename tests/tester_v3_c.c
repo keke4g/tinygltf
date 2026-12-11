@@ -932,6 +932,59 @@ static int check_non_object_root_rejected(void) {
   return 1;
 }
 
+/* Allocator that hands out non-zero memory, so the test does not depend on
+ * malloc returning zeroed pages. */
+static void *poison_alloc(size_t size, void *ud) {
+  void *p = malloc(size);
+  (void)ud;
+  if (p) memset(p, 0xA5, size);
+  return p;
+}
+static void *poison_realloc(void *ptr, size_t old_size, size_t new_size, void *ud) {
+  (void)old_size;
+  (void)ud;
+  return realloc(ptr, new_size);
+}
+static void poison_free(void *ptr, size_t size, void *ud) {
+  (void)size;
+  (void)ud;
+  free(ptr);
+}
+
+/* A non-object element in a top-level array must be rejected without leaving
+ * an uninitialised slot that later code (index/range validation, stream
+ * callbacks, the caller) reads as pointers and counts. */
+static int check_non_object_array_element_rejected(void) {
+  static const uint8_t json[] =
+      "{\"asset\":{\"version\":\"2.0\"},"
+      "\"buffers\":[1],\"meshes\":[2],\"nodes\":[3],\"scenes\":[4],"
+      "\"animations\":[5],\"skins\":[6]}";
+  tg3_model model;
+  tg3_error_stack errors;
+  tg3_parse_options opts;
+  tg3_error_code err;
+
+  tg3_error_stack_init(&errors);
+  tg3_parse_options_init(&opts);
+  opts.memory.allocator.alloc = poison_alloc;
+  opts.memory.allocator.realloc = poison_realloc;
+  opts.memory.allocator.free = poison_free;
+  err = tg3_parse(&model, &errors, json, (uint64_t)(sizeof(json) - 1), "", 0, &opts);
+  if (err == TG3_OK ||
+      (model.scenes_count > 0 && (model.scenes[0].nodes || model.scenes[0].nodes_count)) ||
+      (model.nodes_count > 0 && (model.nodes[0].children || model.nodes[0].children_count)) ||
+      (model.meshes_count > 0 && (model.meshes[0].primitives || model.meshes[0].primitives_count)) ||
+      (model.buffers_count > 0 && (model.buffers[0].data.data || model.buffers[0].data.count))) {
+    fprintf(stderr, "non-object array element not rejected cleanly: err=%d\n", (int)err);
+    tg3_model_free(&model);
+    tg3_error_stack_free(&errors);
+    return 0;
+  }
+  tg3_model_free(&model);
+  tg3_error_stack_free(&errors);
+  return 1;
+}
+
 static int check_huge_integer_field_rejected(void) {
   static const uint8_t json[] =
       "{\"asset\":{\"version\":\"2.0\"},\"scene\":6.66667e+70}";
@@ -1256,6 +1309,120 @@ static int check_sparse_accessor_range_rejected(void) {
   }
   tg3_model_free(&model);
   tg3_error_stack_free(&errors);
+  return 1;
+}
+
+/* A buffer data URI that decodes to fewer bytes than byteLength must be
+ * rejected. The 0-byte case (one base64 character, or only characters
+ * outside the alphabet) used to slip past range validation because
+ * data.count == 0 reads as "not loaded" while data.data is non-NULL. */
+static int check_short_data_uri_buffer_rejected(void) {
+  static const char *const uris[] = {
+      "data:application/octet-stream;base64,A",
+      "data:application/octet-stream;base64,!!!!!!!!",
+      "data:application/octet-stream;base64,AAAA"};
+  char json[512];
+  uint32_t u;
+  for (u = 0; u < sizeof(uris) / sizeof(uris[0]); ++u) {
+    tg3_model model;
+    tg3_error_stack errors;
+    tg3_parse_options opts;
+    tg3_error_code err;
+    uint32_t i;
+    int saw = 0;
+    int n = snprintf(json, sizeof(json),
+                     "{\"asset\":{\"version\":\"2.0\"},"
+                     "\"buffers\":[{\"uri\":\"%s\",\"byteLength\":4096}],"
+                     "\"bufferViews\":[{\"buffer\":0,\"byteLength\":4096}]}",
+                     uris[u]);
+    tg3_error_stack_init(&errors);
+    tg3_parse_options_init(&opts);
+    err = tg3_parse(&model, &errors, (const uint8_t *)json, (uint64_t)n, "", 0, &opts);
+    for (i = 0; i < errors.count; ++i) {
+      if (errors.entries[i].code == TG3_ERR_BUFFER_SIZE_MISMATCH) saw = 1;
+    }
+    if (err == TG3_OK || !saw) {
+      fprintf(stderr, "short data URI buffer %u not rejected: err=%d\n", u, (int)err);
+      tg3_model_free(&model);
+      tg3_error_stack_free(&errors);
+      return 0;
+    }
+    tg3_model_free(&model);
+    tg3_error_stack_free(&errors);
+    if (u == 2) {
+      /* Non-empty but short: must also be rejected with no error stack. */
+      err = tg3_parse(&model, NULL, (const uint8_t *)json, (uint64_t)n, "", 0, &opts);
+      tg3_model_free(&model);
+      if (err == TG3_OK) {
+        fprintf(stderr, "short data URI buffer accepted without error stack\n");
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+/* fs read_file callback that serves *(uint64_t *)user_data bytes of zeroes
+ * for any path, to model an external buffer file shorter than byteLength. */
+static int32_t short_read_file(uint8_t **out_data, uint64_t *out_size,
+                               const char *path, uint32_t path_len,
+                               void *user_data) {
+  uint64_t size = *(const uint64_t *)user_data;
+  (void)path; (void)path_len;
+  *out_data = (uint8_t *)calloc(1, size > 0 ? (size_t)size : 1u);
+  if (!*out_data) return 0;
+  *out_size = size;
+  return 1;
+}
+
+static void short_free_file(uint8_t *data, uint64_t size, void *user_data) {
+  (void)size; (void)user_data;
+  free(data);
+}
+
+/* An external buffer file shorter than buffer.byteLength must be rejected,
+ * including an empty file, and also when the caller passes no error stack. */
+static int check_short_external_buffer_rejected(void) {
+  static const uint8_t json[] =
+      "{\"asset\":{\"version\":\"2.0\"},"
+      "\"buffers\":[{\"uri\":\"short.bin\",\"byteLength\":4096}],"
+      "\"bufferViews\":[{\"buffer\":0,\"byteLength\":4096}]}";
+  static const uint64_t sizes[] = {0u, 3u, 4095u};
+  uint32_t u;
+  for (u = 0; u < sizeof(sizes) / sizeof(sizes[0]); ++u) {
+    tg3_model model;
+    tg3_error_stack errors;
+    tg3_parse_options opts;
+    tg3_error_code err;
+    uint64_t size = sizes[u];
+    uint32_t i;
+    int saw = 0;
+    tg3_error_stack_init(&errors);
+    tg3_parse_options_init(&opts);
+    opts.fs.read_file = short_read_file;
+    opts.fs.free_file = short_free_file;
+    opts.fs.user_data = &size;
+    err = tg3_parse(&model, &errors, json, (uint64_t)(sizeof(json) - 1), "", 0, &opts);
+    for (i = 0; i < errors.count; ++i) {
+      if (errors.entries[i].code == TG3_ERR_BUFFER_SIZE_MISMATCH) saw = 1;
+    }
+    tg3_model_free(&model);
+    tg3_error_stack_free(&errors);
+    if (err == TG3_OK || !saw) {
+      fprintf(stderr, "short external buffer (%u bytes) not rejected: err=%d\n",
+              (unsigned)size, (int)err);
+      return 0;
+    }
+    if (size > 0) {
+      err = tg3_parse(&model, NULL, json, (uint64_t)(sizeof(json) - 1), "", 0, &opts);
+      tg3_model_free(&model);
+      if (err == TG3_OK) {
+        fprintf(stderr, "short external buffer (%u bytes) accepted without error stack\n",
+                (unsigned)size);
+        return 0;
+      }
+    }
+  }
   return 1;
 }
 
@@ -2043,6 +2210,9 @@ int main(int argc, char **argv) {
   if (!check_non_object_root_rejected()) {
     return 1;
   }
+  if (!check_non_object_array_element_rejected()) {
+    return 1;
+  }
   if (!check_huge_integer_field_rejected()) {
     return 1;
   }
@@ -2074,6 +2244,12 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (!check_sparse_accessor_range_rejected()) {
+    return 1;
+  }
+  if (!check_short_data_uri_buffer_rejected()) {
+    return 1;
+  }
+  if (!check_short_external_buffer_rejected()) {
     return 1;
   }
   if (!check_skip_extras_values_opt_in()) {

@@ -1345,8 +1345,20 @@ static int tg3__parse_buffer(tg3__parse_ctx *ctx, const tg3json_value *o,
                                 "Failed to decode buffer data URI", NULL, -1);
                 return 0;
             }
-            buf->data.data = decoded;
+            /* Same rule as the GLB BIN chunk above: the loaded bytes must
+             * cover byteLength. A URI that decodes to 0 bytes (e.g. a single
+             * base64 character, or only non-alphabet characters) would
+             * otherwise pass validation, because the range validator treats
+             * data.count == 0 as "not loaded". Keep what was decoded so the
+             * range validator still sees the short length. */
+            buf->data.data = decoded_len > 0 ? decoded : NULL;
             buf->data.count = decoded_len;
+            if ((uint64_t)decoded_len < byte_length) {
+                tg3__error_push(ctx->errors, TG3_SEVERITY_ERROR, TG3_ERR_BUFFER_SIZE_MISMATCH,
+                                "Buffer data URI decodes to fewer bytes than buffer.byteLength",
+                                NULL, -1);
+                return 0;
+            }
         } else {
             uint8_t *file_data = NULL;
             uint64_t file_size = 0;
@@ -1369,6 +1381,12 @@ static int tg3__parse_buffer(tg3__parse_ctx *ctx, const tg3json_value *o,
                                     "OOM for external buffer data", NULL, -1);
                 }
                 if (ctx->opts.fs.free_file) ctx->opts.fs.free_file(file_data, file_size, ctx->opts.fs.user_data);
+                if (file_size < byte_length) {
+                    tg3__error_push(ctx->errors, TG3_SEVERITY_ERROR, TG3_ERR_BUFFER_SIZE_MISMATCH,
+                                    "External buffer file smaller than buffer.byteLength", NULL, -1);
+                    tg3__parse_extras_and_extensions(ctx, o, &buf->ext);
+                    return 0;
+                }
             }
         }
     }
@@ -1810,6 +1828,10 @@ static int tg3__parse_audio_emitter(tg3__parse_ctx *ctx, const tg3json_value *o,
                 size_t _i; \
                 Type *_items = (Type *)tg3__arena_alloc((ctx)->arena, _count * sizeof(Type)); \
                 if (_items) { \
+                    /* Arena memory is uninitialised; elements skipped below \
+                     * (non-object JSON values) must not expose stale bytes \
+                     * as pointers/counts to validation or the caller. */ \
+                    TINYGLTF3_MEMSET(_items, 0, _count * sizeof(Type)); \
                     for (_i = 0; _i < _count; ++_i) { \
                         const tg3json_value *_it = tg3json_array_get(_arr, _i); \
                         if (!tg3__json_is_object(_it)) { \
@@ -1834,6 +1856,10 @@ static int tg3__parse_audio_emitter(tg3__parse_ctx *ctx, const tg3json_value *o,
                 size_t _i; \
                 Type *_items = (Type *)tg3__arena_alloc((ctx)->arena, _count * sizeof(Type)); \
                 if (_items) { \
+                    /* Arena memory is uninitialised; elements skipped below \
+                     * (non-object JSON values) must not expose stale bytes \
+                     * as pointers/counts to validation or the caller. */ \
+                    TINYGLTF3_MEMSET(_items, 0, _count * sizeof(Type)); \
                     for (_i = 0; _i < _count; ++_i) { \
                         const tg3json_value *_it = tg3json_array_get(_arr, _i); \
                         if (!tg3__json_is_object(_it)) { \
